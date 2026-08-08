@@ -1,0 +1,11 @@
+name: astrbot_plugin_prompt_cache_keepalive
+desc: LLM prompt cache 保活插件。在空闲时自动发送轻量 probe 请求，保持 provider 端缓存温暖，避免冷启动。
+author: cxk1993
+version: 0.1.0
+repo: https://github.com/cxk1993/astrbot_plugin_prompt_cache_keepalive
+short_desc: 在空闲时自动保活 LLM prompt cache，节省 Token 成本
+support_platforms:
+  - aiocqhttp
+  - qq_official
+  - telegram
+  - discord
