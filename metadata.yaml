@@ -5,6 +5,7 @@ author: cxk1993
 version: 0.1.0
 repo: https://github.com/cxk1993/astrbot_plugin_prompt_cache_keepalive
 short_desc: 在空闲时自动保活 LLM prompt cache，节省 Token 成本
+astrbot_version: ">=4.16"
 social_link: https://github.com/cxk1993
 tags:
   - cache

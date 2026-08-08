@@ -11,15 +11,15 @@ LLM prompt cache 保活插件 — PromptCacheKeepalivePlugin
   /keepalive arm         — 手动上报当前会话的前缀给保活服务
 
 配置（AstrBot WebUI 插件设置）:
-  - api_base:    LLM API 地址（默认从 AstrBot 配置读取）
-  - api_key:     API Key（默认从 AstrBot 配置读取）
-  - model:       模型名（默认从 AstrBot 配置读取）
+  - api_base:    LLM API 地址（留空则从 AstrBot 当前会话的 provider 配置读取）
+  - api_key:     API Key（留空则从 AstrBot 当前会话的 provider 配置读取）
+  - model:       模型名（留空则从 AstrBot 当前会话的 provider 配置读取）
   - ttl_seconds: 缓存 TTL，默认 300
   - idle_timeout: 空闲超时（秒），默认 3600
 
 设计:
-  方案 A（简单版）— 自动通过 on_llm_request/on_llm_response 钩子捕获前缀，
-  用户也可以手动 /keepalive arm 上报。不侵入 AstrBot 内部 provider 调用链路。
+  方案 A（精进版）— 自动通过 on_llm_request/on_llm_response 钩子捕获前缀，
+  用户也可手动 /keepalive arm 上报。Probe 默认复用 AstrBot 当前会话的 provider 配置。
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ from typing import Any
 
 import httpx
 
-from astrbot.api import star
+from astrbot.api import AstrBotConfig, star
 from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.api.provider import LLMResponse, ProviderRequest
 
@@ -48,6 +48,9 @@ logger = logging.getLogger(__name__)
 # 每个会话最多保留的最近请求上下文数
 _MAX_CACHED_CONTEXTS = 5
 
+# 预设的 probe 消息（轻量级，不触发工具调用）
+_PROBE_MESSAGE_TEXT = "prompt-cache-keepalive probe; reply with a single token."
+
 
 @star.register(
     name="prompt_cache_keepalive",
@@ -56,8 +59,9 @@ _MAX_CACHED_CONTEXTS = 5
     version="0.1.0",
 )
 class KeepalivePlugin(star.Star):
-    def __init__(self, context: star.Context) -> None:
+    def __init__(self, context: star.Context, config: AstrBotConfig) -> None:
         super().__init__(context)
+        self.config = config
         self._svc: PromptCacheKeepaliveService | None = None
         # session_id -> {contexts, system_prompt, model, timestamp}
         self._pending_contexts: dict[str, dict[str, Any]] = {}
@@ -145,11 +149,18 @@ class KeepalivePlugin(star.Star):
         session_id = self._get_session_id(event)
 
         if subcmd == "on":
+            ttl = self.config.get("ttl_seconds", 300)
+            idle = self.config.get("idle_timeout", 3600)
+            try:
+                ttl = int(ttl) if ttl else 300
+                idle = int(idle) if idle else 3600
+            except (ValueError, TypeError):
+                ttl, idle = 300, 3600
             await self._svc.set_enabled(
                 session_id,
                 enabled=True,
-                ttl_seconds=self._get_config_int("ttl_seconds", 300),
-                idle_timeout_seconds=self._get_config_int("idle_timeout", 3600),
+                ttl_seconds=max(300, min(86400, ttl)),
+                idle_timeout_seconds=max(300, min(86400, idle)),
             )
             yield event.plain_result(
                 "✅ 缓存保活已开启\n"
@@ -221,16 +232,18 @@ class KeepalivePlugin(star.Star):
     ) -> ProbeResult:
         """发送保活 probe 请求到 LLM provider。
 
-        使用 AstrBot 或用户配置的 API 地址/Key/模型发送轻量请求。
+        Probe 默认复用 AstrBot 当前会话的 provider 配置（从 cmd_config 读取）。
+        用户也可在插件设置中单独配置 api_base / api_key / model 来覆盖。
         """
-        api_base = self._get_config_str("api_base", "")
-        api_key = self._get_config_str("api_key", "")
-        model = self._get_config_str("model", config.model or "")
+        # 从插件配置读取（优先），或从 AstrBot 全局配置读取 provider 源信息
+        api_base = self._resolve_config("api_base", "")
+        api_key = self._resolve_config("api_key", "")
+        model = self._resolve_config("model", config.model or "")
 
         if not api_base or not model:
             logger.warning(
                 "probe 未配置: api_base 或 model 为空。"
-                "请在 AstrBot WebUI 插件设置中配置 prompt_cache_keepalive.api_base 等参数。"
+                "请在 AstrBot WebUI 插件设置中配置 api_base 等参数。"
             )
             return ProbeResult(ok=False, error="not_configured")
 
@@ -240,6 +253,11 @@ class KeepalivePlugin(star.Star):
                     {"role": m.role, "content": m.content}
                     for m in messages
                 ]
+                # 添加 probe 消息
+                openai_messages.append({
+                    "role": "user",
+                    "content": _PROBE_MESSAGE_TEXT,
+                })
                 payload = {
                     "model": model,
                     "messages": openai_messages,
@@ -263,23 +281,25 @@ class KeepalivePlugin(star.Star):
                 usage = data.get("usage", {}) or {}
                 cached = 0
                 if "prompt_tokens_details" in usage:
-                    cached = (
-                        usage["prompt_tokens_details"].get("cached_tokens", 0) or 0
-                    )
-                # 一些 provider 可能用其他字段
+                    cached = usage["prompt_tokens_details"].get("cached_tokens", 0) or 0
                 if not cached:
                     cached = usage.get("cached_tokens", 0) or 0
+                # Anthropic 格式
+                if not cached:
+                    cached = usage.get("cache_read_input_tokens", 0) or 0
 
-                return ProbeResult(
-                    ok=True,
-                    cache_read_tokens=int(cached),
-                )
+                return ProbeResult(ok=True, cache_read_tokens=int(cached))
 
         except httpx.HTTPStatusError as e:
-            logger.warning(f"probe HTTP error: {e.response.status_code}")
-            return ProbeResult(ok=False, error=f"http_{e.response.status_code}")
+            error_msg = f"http_{e.response.status_code}"
+            logger.warning(f"probe HTTP error: {error_msg}")
+            # 400 = 上下文可能不兼容，500 = provider 问题，都不应重试
+            return ProbeResult(ok=False, error=error_msg)
+        except httpx.TimeoutException:
+            logger.warning("probe 超时")
+            return ProbeResult(ok=False, error="timeout")
         except httpx.RequestError as e:
-            logger.warning(f"probe request error: {e}")
+            logger.warning(f"probe request error: {type(e).__name__}")
             return ProbeResult(ok=False, error="request_error")
         except Exception as e:
             logger.warning(f"probe unexpected error: {type(e).__name__}: {e}")
@@ -292,26 +312,58 @@ class KeepalivePlugin(star.Star):
         """获取统一会话 ID。"""
         return event.unified_msg_origin or event.session.session_id or "default"
 
-    def _get_config_str(self, key: str, default: str = "") -> str:
-        """从插件配置或 AstrBot 全局配置中读取字符串值。"""
-        try:
-            cfg = self.context.get_config()
-            val = cfg.get(f"prompt_cache_keepalive.{key}")
-            if val is not None and str(val).strip():
-                return str(val).strip()
-        except Exception:
-            pass
-        return default
+    def _resolve_config(self, key: str, default: str = "") -> str:
+        """从插件配置（优先）或 AstrBot 全局 provider source 配置中读取值。
 
-    def _get_config_int(self, key: str, default: int) -> int:
-        """从插件配置中读取整数。"""
+        查找优先级:
+          1. 插件 _conf_schema.json 中用户设置的值
+          2. AstrBot cmd_config 中匹配的 provider source 配置
+        """
+        # 1. 插件专属配置
+        val = self.config.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+
+        # 2. 尝试从 AstrBot 全局 provider_sources 读取
         try:
             cfg = self.context.get_config()
-            val = cfg.get(f"prompt_cache_keepalive.{key}")
-            if val is not None:
-                return int(val)
+            if isinstance(cfg, list):
+                cfg = cfg[0] if cfg else {}
+            provider_sources = cfg.get("provider_sources", [])
+            for source in provider_sources if isinstance(provider_sources, list) else []:
+                if not isinstance(source, dict):
+                    continue
+                # 查找第一个启用的、有 api_base 的 chat provider source
+                if source.get("enable", True) is False:
+                    continue
+                source_type = source.get("type", "")
+                if source_type not in ("openai_chat_completion", "openai", ""):
+                    continue
+                if key == "api_base":
+                    v = source.get("api_base", "")
+                    if v:
+                        return str(v)
+                elif key == "api_key":
+                    v = source.get("key", "")
+                    if v:
+                        # key 可能是列表
+                        if isinstance(v, list):
+                            for k in v:
+                                if k:
+                                    return str(k)
+                        return str(v)
+                elif key == "model":
+                    # 从第一个启用的 chat provider 中取 model
+                    providers = cfg.get("provider", [])
+                    if isinstance(providers, list):
+                        for p in providers:
+                            if isinstance(p, dict) and p.get("provider_source_id") == source.get("id", ""):
+                                m = p.get("model", "")
+                                if m:
+                                    return str(m)
         except Exception:
             pass
+
         return default
 
     def _build_messages(self, ctx: dict[str, Any]) -> list[Message]:
