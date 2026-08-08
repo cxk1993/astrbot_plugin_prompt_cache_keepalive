@@ -1,34 +1,26 @@
 """
 LLM prompt cache 保活插件 — PromptCacheKeepalivePlugin
 
-在 AstrBot 空闲时自动发送轻量 probe 请求，保持 LLM provider 端 prompt cache 温暖，
-避免用户回来时因缓存过期而触发昂贵的冷启动重建。
-
-功能（同步 OpenSquilla PR #1036 改进）:
-  - OpenRouter 透明 session ID 亲和: probe 携带不透明随机 id，路由到同一台后端
-  - Usage accounting: probe 用量归因记录，status 可查累计开销
-  - 成本估算 + 费用警告: 开启时显示预计请求数和 token 消耗
-  - Session 删除/重置时自动禁用保活
-  - 上下文压缩/变更时自动丢弃过期快照
+设计思路（参考 proactive_chat 的沉默计时 + 活跃度管理）:
+  - 默认开启，无需指令操作
+  - 自动识别近期活跃的会话进行保活，无视长期冷淡的会话
+  - 每次新消息自动重置空闲计时和保活次数
+  - Probe 配置实时从 AstrBot 当前 provider 自动读取，无需用户手动配置
 
 用法:
-  /keepalive on          — 开启保活
-  /keepalive off         — 关闭保活
-  /keepalive status      — 查看当前状态
-  /keepalive arm         — 手动上报当前会话的前缀给保活服务
+  /keepalive status   — 查看当前会话保活状态
+  /keepalive stats    — 查看全局统计
 
 配置（AstrBot WebUI 插件设置）:
-  - api_base:    LLM API 地址（留空自动从 AstrBot 配置探测）
-  - api_key:     API Key（留空自动从 AstrBot 配置探测）
-  - model:       模型名（留空自动从 AstrBot 配置探测）
-  - ttl_seconds: 缓存 TTL，默认 300
-  - idle_timeout: 空闲超时（秒），默认 3600
+  - ttl_seconds: 缓存 TTL，默认 300（5 分钟）
+  - idle_timeout: 空闲超时（秒），默认 3600（1 小时）
 """
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import time
 import uuid
@@ -38,7 +30,6 @@ import httpx
 
 from astrbot.api import AstrBotConfig, star
 from astrbot.api.event import filter, AstrMessageEvent
-from astrbot.api.provider import LLMResponse, ProviderRequest
 
 from prompt_cache_keepalive import (
     ChatConfig,
@@ -50,185 +41,132 @@ from prompt_cache_keepalive import (
 
 logger = logging.getLogger(__name__)
 
-# 每个会话最多保留的最近请求上下文数
-_MAX_CACHED_CONTEXTS = 5
 _PROBE_MESSAGE_TEXT = "prompt-cache-keepalive probe; reply with a single token."
-
-# 成本估算（大致参考，实际因 provider 而异）
-_ESTIMATED_CACHE_WRITE_COST_PER_1K = 0.003  # $/1K tokens
-_ESTIMATED_CACHE_READ_COST_PER_1K = 0.0003  # $/1K tokens
+_ESTIMATED_CACHE_WRITE_COST_PER_1K = 0.003
+_ESTIMATED_CACHE_READ_COST_PER_1K = 0.0003
 
 
 @star.register(
     name="prompt_cache_keepalive",
     desc="LLM prompt cache 保活插件。在空闲时自动发送轻量 probe 请求，保持 provider 端缓存温暖。",
     author="cxk1993",
-    version="0.2.0",
+    version="0.3.0",
 )
 class KeepalivePlugin(star.Star):
     def __init__(self, context: star.Context, config: AstrBotConfig) -> None:
         super().__init__(context)
         self.config = config
         self._svc: PromptCacheKeepaliveService | None = None
-        # session_id -> {contexts, system_prompt, model, timestamp}
-        self._pending_contexts: dict[str, dict[str, Any]] = {}
-        # OpenRouter 亲和: {model_hash -> opaque random id}
-        self._affinity_ids: dict[str, str] = {}
-        # Usage accounting: 累计统计
+
+        # 会话活跃度追踪（参考 proactive_chat 的 last_message_times）
+        self._last_active: dict[str, float] = {}
+        # 会话最后使用的 provider 信息缓存（session_id -> dict）
+        self._session_providers: dict[str, dict[str, str]] = {}
+
+        # 清理任务
+        self._cleanup_task: asyncio.Task[None] | None = None
+
+        # Usage accounting
         self._probe_count: int = 0
         self._probe_hit_tokens: int = 0
         self._probe_miss_count: int = 0
-        # 上一次记录的上下文长度（用于检测压缩/变更）
-        self._last_context_length: dict[str, int] = {}
+
+        # OpenRouter 亲和 ID
+        self._affinity_ids: dict[str, str] = {}
 
     # ── 生命周期 ──────────────────────────────────────────────
 
     async def initialize(self) -> None:
         self._svc = PromptCacheKeepaliveService(probe_fn=self._probe_fn)
-        logger.info("prompt_cache_keepalive v0.2.0 initialized")
+        # 启动后台清理任务，每 60s 扫描一次冷淡会话
+        self._cleanup_task = asyncio.create_task(self._cleanup_loop())
+        logger.info("prompt_cache_keepalive v0.3.0 initialized")
 
     async def terminate(self) -> None:
+        if self._cleanup_task and not self._cleanup_task.done():
+            self._cleanup_task.cancel()
+            try:
+                await self._cleanup_task
+            except asyncio.CancelledError:
+                pass
         if self._svc:
             await self._svc.close()
             self._svc = None
         logger.info("prompt_cache_keepalive terminated")
 
-    # ── LLM 生命周期钩子 ──────────────────────────────────────
+    # ── 消息监听（参考 proactive_chat 的 event_message_type 模式）──
 
-    @filter.on_llm_request()
-    async def _on_llm_request(
-        self, event: AstrMessageEvent, req: ProviderRequest
-    ) -> None:
-        """捕获 LLM 请求上下文 + 检测压缩/变更。"""
-        session_id = self._get_session_id(event)
+    @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE, priority=999)
+    async def on_friend_message(self, event: AstrMessageEvent) -> None:
+        await self._on_message(event)
 
-        # ── 改进 ⑤: 检测上下文压缩/变更，丢弃过期快照 ──
-        ctx_len = len(str(req.contexts or []))
-        prev_len = self._last_context_length.get(session_id)
-        if prev_len is not None and prev_len > ctx_len + 100:
-            # 上下文明显变短了（压缩），丢弃过期快照
-            if self._svc and self._svc.is_enabled(session_id):
-                self._svc.refresh_required(session_id, "context_compressed")
-                logger.info("检测到上下文压缩，丢弃 session %s 的保活快照", session_id)
-        self._last_context_length[session_id] = ctx_len
+    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=998)
+    async def on_group_message(self, event: AstrMessageEvent) -> None:
+        await self._on_message(event)
 
-        # 保存请求上下文
-        self._pending_contexts[session_id] = {
-            "contexts": list(req.contexts or []),
-            "system_prompt": req.system_prompt or "",
-            "model": req.model or "",
-            "timestamp": time.time(),
-        }
-        if len(self._pending_contexts) > _MAX_CACHED_CONTEXTS:
-            oldest = min(
-                self._pending_contexts.keys(),
-                key=lambda k: self._pending_contexts[k]["timestamp"],
-            )
-            self._pending_contexts.pop(oldest, None)
-
-    @filter.on_llm_response()
-    async def _on_llm_response(
-        self, event: AstrMessageEvent, response: LLMResponse
-    ) -> None:
-        """LLM 成功响应后，将请求上下文注册为保活候选。"""
+    async def _on_message(self, event: AstrMessageEvent) -> None:
+        """每条消息触发：更新活跃度 + 自动开启保活 + 重置计时。"""
         if self._svc is None:
             return
-        session_id = self._get_session_id(event)
-        ctx = self._pending_contexts.pop(session_id, None)
-        if ctx is None:
-            return
-        if response.role == "err":
-            return
-        self._svc.renew(session_id)
+        session_id = event.unified_msg_origin or event.session.session_id or "default"
+        now = time.time()
+
+        # ① 更新最后活跃时间
+        self._last_active[session_id] = now
+
+        # ② 记录该会话的 provider 信息（用于后续 probe）
+        self._cache_provider_info(session_id)
+
+        # ③ 如果该会话还没开启保活，自动开启
         if not self._svc.is_enabled(session_id):
-            return
-        messages = self._build_messages(ctx)
-        if not messages:
-            return
-        candidate = PromptCacheKeepaliveCandidate(
-            session_key=session_id,
-            provider_id="astrbot",
-            model=ctx["model"],
-            messages=tuple(messages),
-            tools=(),
-            config=ChatConfig(model=ctx["model"]),
-        )
-        self._svc.record_candidate(candidate)
-
-    # ── 改进 ④: Session 删除时自动禁用 ──
-    @filter.on_agent_begin()
-    async def _on_agent_begin(
-        self, event: AstrMessageEvent, run_context: Any
-    ) -> None:
-        """Agent 开始运行前，检测 session 是否被重置/删除。"""
-        if self._svc is None:
-            return
-        session_id = self._get_session_id(event)
-        # 检查 pending_contexts 是否为空 = 可能是新 session
-        if session_id not in self._pending_contexts:
-            # 没有缓存的上下文，但可能是新会话
-            # 如果保活之前开启了但 prefix 没了，说明 session 被重置了
-            if self._svc.is_enabled(session_id):
-                st = self._svc.status(session_id)
-                if st.get("state") in ("paused", "waiting", "scheduled"):
-                    # 如果状态是 paused/waiting/scheduled 但没有 pending_context，
-                    # 说明 session 可能被重置了，保持开启但丢弃前缀
-                    self._svc.refresh_required(session_id, "session_reset_detected")
-
-    # ── 命令处理器 ────────────────────────────────────────────
-
-    @filter.command("keepalive")
-    async def _cmd_keepalive(
-        self, event: AstrMessageEvent, subcmd: str = "status"
-    ) -> None:
-        """保活命令组。"""
-        if self._svc is None:
-            yield event.plain_result("⚠️ 保活插件未初始化")
-            return
-
-        session_id = self._get_session_id(event)
-
-        if subcmd == "on":
-            ttl = self.config.get("ttl_seconds", 300)
-            idle = self.config.get("idle_timeout", 3600)
-            try:
-                ttl = int(ttl) if ttl else 300
-                idle = int(idle) if idle else 3600
-            except (ValueError, TypeError):
-                ttl, idle = 300, 3600
-            ttl = max(300, min(86400, ttl))
-            idle = max(300, min(86400, idle))
-
+            ttl = self._get_ttl()
+            idle = self._get_idle_timeout()
             await self._svc.set_enabled(
                 session_id, enabled=True,
                 ttl_seconds=ttl, idle_timeout_seconds=idle,
             )
 
-            # ── 改进 ③: 成本估算 + 费用警告 ──
-            interval = int(ttl * 0.8)
-            max_probes = idle // interval  # 在一个 idle 窗口内最多 probe 次数
-            # 假设前缀约 5000 tokens，每次 probe 消耗约 1 token 输出
-            est_write_tokens = 5000  # 第一次写入缓存
-            est_read_tokens = 5000 * max_probes   # 后续读缓存
-            est_cost = (
-                est_write_tokens / 1000 * _ESTIMATED_CACHE_WRITE_COST_PER_1K
-                + est_read_tokens / 1000 * _ESTIMATED_CACHE_READ_COST_PER_1K
-            )
+        # ④ 每次消息重置空闲计时
+        self._svc.renew(session_id)
 
-            yield event.plain_result(
-                "✅ 缓存保活已开启\n"
-                f"⏱  TTL: {ttl}s | 间隔: {interval}s | 空闲超时: {idle}s\n"
-                f"📊 预计每个 idle 窗口最多 {max_probes} 次 probe\n"
-                f"💰 预估冷启动花费: ~${est_cost:.5f} (参考)\n"
-                "⚠️ 实际费用取决于 provider 定价\n"
-                "📌 发送 /keepalive arm 手动上报前缀，或等待 LLM 自动捕获"
-            )
+    # ── 后台清理任务（冷淡会话自动暂停保活）──
 
-        elif subcmd == "off":
-            await self._svc.set_enabled(session_id, enabled=False)
-            yield event.plain_result("🛑 缓存保活已关闭")
+    async def _cleanup_loop(self) -> None:
+        """每 60s 扫描一次，超过 idle_timeout 无消息的会话自动暂停保活。"""
+        try:
+            while True:
+                await asyncio.sleep(60)
+                if self._svc is None:
+                    continue
+                now = time.time()
+                idle_timeout = self._get_idle_timeout()
+                for session_id, last_active in list(self._last_active.items()):
+                    if now - last_active > idle_timeout:
+                        # 超过空闲超时，暂停保活（不报错，安静释放）
+                        await self._svc.set_enabled(session_id, enabled=False)
+                        self._last_active.pop(session_id, None)
+                        self._session_providers.pop(session_id, None)
+                        logger.debug(
+                            "keepalive paused for idle session: %s",
+                            session_id[:50],
+                        )
+        except asyncio.CancelledError:
+            raise
 
-        elif subcmd == "status":
+    # ── 命令 ─────────────────────────────────────────────────
+
+    @filter.command("keepalive")
+    async def _cmd_keepalive(
+        self, event: AstrMessageEvent, subcmd: str = "status"
+    ) -> None:
+        """保活状态查询。"""
+        if self._svc is None:
+            yield event.plain_result("⚠️ 保活插件未初始化")
+            return
+
+        session_id = event.unified_msg_origin or event.session.session_id or "default"
+
+        if subcmd == "status":
             st = self._svc.status(session_id)
             lines = [
                 f"📊 保活状态: {st['state']}",
@@ -239,13 +177,9 @@ class KeepalivePlugin(star.Star):
             if st.get("idleExpiresAt"):
                 remaining = max(0, (st["idleExpiresAt"] / 1000) - time.time())
                 lines.append(f"   ⏳ 空闲到期: {int(remaining)}s 后")
-            # ── 改进 ②: Usage accounting 显示 ──
             lines.append(f"   📈 累计 probe: {self._probe_count} 次")
             if self._probe_hit_tokens > 0:
                 lines.append(f"   💰 累计缓存命中: {self._probe_hit_tokens} tokens")
-                # 估算节省
-                saved = self._probe_hit_tokens / 1000 * _ESTIMATED_CACHE_WRITE_COST_PER_1K
-                lines.append(f"   💵 预计节省: ~${saved:.5f}")
             if self._probe_miss_count > 0:
                 lines.append(f"   ❌ 缓存未命中: {self._probe_miss_count} 次")
             if st.get("lastCacheHitTokens"):
@@ -258,35 +192,27 @@ class KeepalivePlugin(star.Star):
                 lines.append(f"   ℹ️  原因: {st['reason']}")
             yield event.plain_result("\n".join(lines))
 
-        elif subcmd == "arm":
-            ctx = self._pending_contexts.get(session_id)
-            if not ctx:
-                yield event.plain_result(
-                    "⚠️ 没有可用的 LLM 请求上下文。请先发送一条消息触发 LLM 调用。"
-                )
-                return
-            messages = self._build_messages(ctx)
-            if not messages:
-                yield event.plain_result("⚠️ 无法构建消息前缀。")
-                return
-            candidate = PromptCacheKeepaliveCandidate(
-                session_key=session_id,
-                provider_id="astrbot",
-                model=ctx["model"],
-                messages=tuple(messages),
-                tools=(),
-                config=ChatConfig(model=ctx["model"]),
+        elif subcmd == "stats":
+            active_count = sum(
+                1 for sid in self._last_active
+                if self._svc.is_enabled(sid)
             )
-            self._svc.record_candidate(candidate)
-            yield event.plain_result("✅ 已手动上报缓存前缀，保活服务开始调度 probe")
+            lines = [
+                f"📊 全局保活统计",
+                f"   👥 活跃会话: {len(self._last_active)} 个",
+                f"   🟢 保活中: {active_count} 个",
+                f"   📈 累计 probe: {self._probe_count} 次",
+                f"   💰 累计缓存命中: {self._probe_hit_tokens} tokens",
+            ]
+            if self._probe_miss_count > 0:
+                lines.append(f"   ❌ 缓存未命中: {self._probe_miss_count} 次")
+            yield event.plain_result("\n".join(lines))
 
         else:
             yield event.plain_result(
                 "用法:\n"
-                "  /keepalive on      — 开启保活\n"
-                "  /keepalive off     — 关闭保活\n"
-                "  /keepalive status  — 查看状态\n"
-                "  /keepalive arm     — 手动上报当前会话前缀"
+                "  /keepalive status  — 查看当前会话状态\n"
+                "  /keepalive stats   — 查看全局统计"
             )
 
     # ── ProbeFn ───────────────────────────────────────────────
@@ -294,22 +220,19 @@ class KeepalivePlugin(star.Star):
     async def _probe_fn(
         self, messages: list[Message], config: ChatConfig
     ) -> ProbeResult:
-        """发送保活 probe 请求到 LLM provider。
+        """发送保活 probe 到 LLM provider。
 
-        包含改进:
-          - ① OpenRouter 透明 session ID 亲和 (X-Session-Id header)
-          - ② Usage accounting (累计统计)
-          - ③ max_tokens=1, 单次重试上限
+        每次 probe 实时从 AstrBot 配置读取 provider 信息，
+        不依赖初始化时缓存的配置，避免配置变更后 probe 失效。
         """
-        api_base = self._resolve_config("api_base", "")
-        api_key = self._resolve_config("api_key", "")
-        model = self._resolve_config("model", config.model or "")
+        # 每次 probe 实时读取 AstrBot 配置
+        api_base, api_key, model = self._resolve_provider_config()
 
         if not api_base or not model:
-            logger.warning("probe 未配置: api_base 或 model 为空")
+            # 静默失败，不报 warning（默认开启模式，安静点好）
             return ProbeResult(ok=False, error="not_configured")
 
-        # ── 改进 ①: OpenRouter 透明 session ID 亲和 ──
+        # OpenRouter 亲和
         affinity_key = hashlib.md5(f"{api_base}:{model}".encode()).hexdigest()
         if affinity_key not in self._affinity_ids:
             self._affinity_ids[affinity_key] = uuid.uuid4().hex
@@ -322,8 +245,7 @@ class KeepalivePlugin(star.Star):
                     for m in messages
                 ]
                 openai_messages.append({
-                    "role": "user",
-                    "content": _PROBE_MESSAGE_TEXT,
+                    "role": "user", "content": _PROBE_MESSAGE_TEXT,
                 })
                 payload = {
                     "model": model,
@@ -334,7 +256,6 @@ class KeepalivePlugin(star.Star):
                 }
                 headers = {
                     "Content-Type": "application/json",
-                    # ①: 不透明随机 id，非真实 session key
                     "X-Session-Id": affinity_id,
                 }
                 if api_key:
@@ -342,8 +263,7 @@ class KeepalivePlugin(star.Star):
 
                 resp = await client.post(
                     f"{api_base.rstrip('/')}/chat/completions",
-                    json=payload,
-                    headers=headers,
+                    json=payload, headers=headers,
                 )
                 resp.raise_for_status()
                 data = resp.json()
@@ -357,17 +277,15 @@ class KeepalivePlugin(star.Star):
                 if not cached:
                     cached = usage.get("cache_read_input_tokens", 0) or 0
 
-                # ── 改进 ②: Usage accounting ──
                 self._probe_count += 1
                 if int(cached) > 0:
                     self._probe_hit_tokens += int(cached)
                 else:
                     self._probe_miss_count += 1
 
-                # 记录 probe 日志（可追踪）
-                logger.info(
-                    "probe_result: session=%s model=%s hit=%d total_hits=%d",
-                    affinity_key, model, int(cached), self._probe_hit_tokens,
+                logger.debug(
+                    "probe: model=%s hit=%d total_hits=%d",
+                    model, int(cached), self._probe_hit_tokens,
                 )
 
                 return ProbeResult(ok=True, cache_read_tokens=int(cached))
@@ -375,86 +293,172 @@ class KeepalivePlugin(star.Star):
         except httpx.HTTPStatusError as e:
             self._probe_count += 1
             self._probe_miss_count += 1
-            error_msg = f"http_{e.response.status_code}"
-            logger.warning("probe HTTP error: %s", error_msg)
-            return ProbeResult(ok=False, error=error_msg)
+            logger.debug("probe HTTP %s: %s", e.response.status_code, model)
+            return ProbeResult(ok=False, error=f"http_{e.response.status_code}")
         except httpx.TimeoutException:
             self._probe_count += 1
             self._probe_miss_count += 1
-            logger.warning("probe 超时")
             return ProbeResult(ok=False, error="timeout")
         except httpx.RequestError as e:
             self._probe_count += 1
             self._probe_miss_count += 1
-            logger.warning("probe request error: %s", type(e).__name__)
+            logger.debug("probe request error: %s", type(e).__name__)
             return ProbeResult(ok=False, error="request_error")
         except Exception as e:
             self._probe_count += 1
             self._probe_miss_count += 1
-            logger.warning("probe unexpected error: %s: %s", type(e).__name__, e)
+            logger.debug("probe error: %s: %s", type(e).__name__, e)
             return ProbeResult(ok=False, error="unexpected_error")
 
     # ── 辅助方法 ──────────────────────────────────────────────
 
-    @staticmethod
-    def _get_session_id(event: AstrMessageEvent) -> str:
-        return event.unified_msg_origin or event.session.session_id or "default"
+    def _get_ttl(self) -> int:
+        try:
+            return max(300, min(86400, int(self.config.get("ttl_seconds", 300))))
+        except (ValueError, TypeError):
+            return 300
 
-    def _resolve_config(self, key: str, default: str = "") -> str:
-        """从插件配置（优先）或 AstrBot 全局 provider source 配置中读取值。"""
-        val = self.config.get(key)
-        if val is not None and str(val).strip():
-            return str(val).strip()
+    def _get_idle_timeout(self) -> int:
+        try:
+            return max(300, min(86400, int(self.config.get("idle_timeout", 3600))))
+        except (ValueError, TypeError):
+            return 3600
+
+    def _cache_provider_info(self, session_id: str) -> None:
+        """记录会话当前使用的 provider 配置。"""
+        try:
+            # 获取当前会话的 provider
+            prov = self.context.get_using_provider()
+            if prov is None:
+                return
+            pcfg = prov.provider_config or {}
+            api_base = pcfg.get("api_base", "") or ""
+            keys = pcfg.get("key", [])
+            api_key = keys[0] if isinstance(keys, list) and keys else ""
+            model = prov.get_model() or ""
+            if api_base and model:
+                self._session_providers[session_id] = {
+                    "api_base": api_base,
+                    "api_key": api_key,
+                    "model": model,
+                }
+        except Exception:
+            pass
+
+    def _get_cached_provider_info(self) -> dict[str, str]:
+        """返回第一个缓存的 provider 信息，或从 AstrBot 全局配置读取。"""
+        # 优先使用缓存的（最近会话的 provider）
+        for info in self._session_providers.values():
+            if info.get("api_base") and info.get("model"):
+                return info
+
+        # 回退：从 cmd_config 读取
+        api_base, api_key, model = self._resolve_provider_config()
+        return {"api_base": api_base, "api_key": api_key, "model": model}
+
+    def _resolve_provider_config(self) -> tuple[str, str, str]:
+        """实时从 AstrBot 全局配置读取第一个可用的 provider 配置。"""
         try:
             cfg = self.context.get_config()
             if isinstance(cfg, list):
                 cfg = cfg[0] if cfg else {}
-            provider_sources = cfg.get("provider_sources", [])
-            for source in provider_sources if isinstance(provider_sources, list) else []:
+
+            # 从 provider_sources 找第一个启用的 api_base 和 key
+            sources = cfg.get("provider_sources", [])
+            for source in sources if isinstance(sources, list) else []:
                 if not isinstance(source, dict):
                     continue
                 if source.get("enable", True) is False:
                     continue
-                source_type = source.get("type", "")
-                if source_type not in ("openai_chat_completion", "openai", ""):
+                src_type = source.get("type", "")
+                api_base = source.get("api_base", "") or ""
+                if not api_base:
                     continue
-                if key == "api_base":
-                    v = source.get("api_base", "")
-                    if v:
-                        return str(v)
-                elif key == "api_key":
-                    v = source.get("key", "")
-                    if v:
-                        if isinstance(v, list):
-                            for k in v:
-                                if k:
-                                    return str(k)
-                        return str(v)
-                elif key == "model":
-                    providers = cfg.get("provider", [])
-                    if isinstance(providers, list):
-                        for p in providers:
-                            if isinstance(p, dict) and p.get("provider_source_id") == source.get("id", ""):
-                                m = p.get("model", "")
-                                if m:
-                                    return str(m)
+                # 只取 chat completion 类型的 provider
+                if src_type not in ("openai_chat_completion",):
+                    continue
+                keys = source.get("key", [])
+                api_key = keys[0] if isinstance(keys, list) and keys else ""
+
+                # 找对应的 provider 配置中的 model
+                model = ""
+                providers = cfg.get("provider", [])
+                if isinstance(providers, list):
+                    for p in providers:
+                        if isinstance(p, dict) and p.get("provider_source_id") == source.get("id", ""):
+                            m = p.get("model", "")
+                            if m:
+                                model = m
+                                break
+                if model:
+                    return api_base, api_key, model
+
+            # 如果 provider_sources 没找到，尝试从 provider 配置直接读
+            providers = cfg.get("provider", [])
+            if isinstance(providers, list):
+                for p in providers:
+                    if isinstance(p, dict) and p.get("enable", True) is not False:
+                        # 通过 provider_source_id 反向查找 source
+                        src_id = p.get("provider_source_id", "")
+                        for s in sources if isinstance(sources, list) else []:
+                            if isinstance(s, dict) and s.get("id") == src_id:
+                                api_base = s.get("api_base", "") or ""
+                                if api_base:
+                                    keys = s.get("key", [])
+                                    api_key = keys[0] if isinstance(keys, list) and keys else ""
+                                    model = p.get("model", "")
+                                    if model:
+                                        return api_base, api_key, model
         except Exception:
             pass
-        return default
 
-    def _build_messages(self, ctx: dict[str, Any]) -> list[Message]:
+        return "", "", ""
+
+    # ── 钩子方法（为 probe 准备候选前缀）──
+
+    @filter.on_llm_request()
+    async def _on_llm_request(
+        self, event: AstrMessageEvent, req: Any
+    ) -> None:
+        """捕获 LLM 请求上下文，用于后续构建保活候选。"""
+        if self._svc is None:
+            return
+        session_id = event.unified_msg_origin or event.session.session_id or "default"
+
+        # 如果有 contexts，构建候选
+        contexts = list(getattr(req, "contexts", []) or [])
+        system_prompt = getattr(req, "system_prompt", "") or ""
+        model = getattr(req, "model", "") or ""
+
+        if not contexts and hasattr(req, "prompt"):
+            # 如果只有 prompt，没法构建完整上下文，跳过
+            return
+
+        # 构建消息列表
         messages: list[Message] = []
-        if ctx["system_prompt"]:
-            messages.append(Message(role="system", content=ctx["system_prompt"]))
-        for msg in ctx.get("contexts", []):
+        if system_prompt:
+            messages.append(Message(role="system", content=system_prompt))
+        for msg in contexts:
             role = msg.get("role", "user")
             content = msg.get("content", "")
             if isinstance(content, list):
-                text_parts = [
+                texts = [
                     c.get("text", "")
                     for c in content
                     if isinstance(c, dict) and c.get("type") == "text"
                 ]
-                content = " ".join(text_parts) if text_parts else str(content)
+                content = " ".join(texts) if texts else str(content)
             messages.append(Message(role=role, content=str(content)))
-        return messages
+
+        if not messages:
+            return
+
+        candidate = PromptCacheKeepaliveCandidate(
+            session_key=session_id,
+            provider_id="astrbot",
+            model=model or self._get_cached_provider_info().get("model", ""),
+            messages=tuple(messages),
+            tools=(),
+            config=ChatConfig(model=model or ""),
+        )
+        self._svc.record_candidate(candidate)

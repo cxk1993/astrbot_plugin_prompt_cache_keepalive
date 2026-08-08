@@ -1,25 +1,4 @@
 {
-  "api_base": {
-    "type": "string",
-    "description": "LLM API 地址",
-    "hint": "留空则自动从 AstrBot 当前会话的 provider 配置读取。如 https://api.openai.com/v1",
-    "obvious_hint": true,
-    "default": ""
-  },
-  "api_key": {
-    "type": "string",
-    "description": "API Key",
-    "hint": "留空则自动从 AstrBot 当前会话的 provider 配置读取",
-    "obvious_hint": true,
-    "default": ""
-  },
-  "model": {
-    "type": "string",
-    "description": "模型名",
-    "hint": "留空则自动从 AstrBot 当前会话的 provider 配置读取。如 gpt-4o、deepseek-v4-flash",
-    "obvious_hint": true,
-    "default": ""
-  },
   "ttl_seconds": {
     "type": "int",
     "description": "缓存 TTL（秒）",
@@ -32,7 +11,7 @@
   "idle_timeout": {
     "type": "int",
     "description": "空闲超时（秒）",
-    "hint": "超过此时间无用户消息则暂停保活，下次对话自动恢复。默认 3600（1 小时）",
+    "hint": "超过此时间无用户消息则暂停该会话保活，下次对话自动恢复。默认 3600（1 小时）",
     "obvious_hint": true,
     "default": 3600,
     "minimum": 300,
